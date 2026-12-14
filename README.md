@@ -61,3 +61,7 @@ Everything stays on your drive. Nothing is uploaded anywhere. The backup folder 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+---
+
+Made by [Kotone Digital](https://kotonedigital.com): systems that give small businesses their hours back.
