@@ -57,3 +57,7 @@ The highlighted button in every dialog is the recommended choice.
 ## Privacy
 
 Everything stays on your drive. Nothing is uploaded anywhere. The backup folder contains private data (Wi-Fi passwords, browser data, optional password exports), so keep the drive safe. The setup's last step offers to delete those files.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
