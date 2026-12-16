@@ -2,6 +2,14 @@ PC REINSTALL KIT  v1.1.0
 ========================
 
 Put this folder on a USB stick or external drive (not the PC's C: drive).
+The backup on a USB stick is the copy that survives the reinstall. If you save the backup
+on the PC, the kit offers to copy it to a USB stick (or any second drive) at the end.
+
+Use an exFAT or NTFS stick. FAT32 sticks cannot hold files over 4 GB; the kit warns and
+skips those files (it lists them).
+
+7zr.exe (the free official 7-Zip console program, from 7-zip.org) belongs in this folder.
+It locks the passwords and keys in the backup with a password you choose.
 
 BEFORE reinstalling (on the old PC)
 -----------------------------------
@@ -9,8 +17,8 @@ BEFORE reinstalling (on the old PC)
    (If Windows says "Windows protected your PC": click More info > Run anyway.)
 2. Click "Start backup". Pick your USB stick when it asks where to save.
 3. Answer the questions - the highlighted button is always the recommended choice.
-4. When it finishes, the USB stick holds the backup AND this kit, plus a file called
-   "START HERE - after reinstalling Windows.txt".
+4. When it finishes, the backup folder (PCBackup_<PC name>_<date>) holds the backup AND
+   this kit, plus a file called "START HERE - after reinstalling Windows.txt".
 5. Click "Checklist" and go through it BEFORE wiping the old PC.
 
 In the backup folder (PCBackup_<PC name>_<date>):
@@ -40,6 +48,10 @@ To force it: powershell -ExecutionPolicy Bypass -File Backup-OldPC.ps1 -Console
 
 PRIVATE FILES on the drive after a backup
 -----------------------------------------
-Network\WiFi (Wi-Fi passwords), Browsers\PasswordExports-PRIVATE (plain-text passwords),
-System\BitLocker-RecoveryKeys-PRIVATE.txt, Firefox profile copies (saved logins),
-AppConfigs\SSH*. The setup's last step offers to delete them once everything works.
+Wi-Fi passwords, exported browser passwords, BitLocker recovery keys, Firefox/Thunderbird
+profiles (saved logins), SSH/AWS/Kubernetes/FileZilla/WinSCP settings.
+The backup asks for a password and locks all of these in Sensitive-PRIVATE.7z. The setup
+asks for the same password and unpacks them only on the new PC while it runs.
+Forget the password and only those items are lost - the rest of the backup still works.
+Without 7zr.exe, or if you leave them unlocked, they stay readable in the backup folder.
+The setup's last step offers to delete them once everything works.

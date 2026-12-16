@@ -43,6 +43,10 @@ function Request-KitAnswer([hashtable]$Msg) {
 function Show-KitYesNo([string]$Text, [bool]$Default = $true) { return [bool](Request-KitAnswer @{ Kind = 'yesno'; Text = $Text; Default = $Default }) }
 function Show-KitInfo([string]$Text, [string]$Button = 'OK') { [void](Request-KitAnswer @{ Kind = 'info'; Text = $Text; Button = $Button }) }
 function Show-KitInput([string]$Text, [string]$Default = '') { return "$(Request-KitAnswer @{ Kind = 'input'; Text = $Text; Default = $Default })" }
+function Show-KitPassword([string]$Text, [bool]$Confirm = $false, [string]$SkipText = 'Skip') {
+    # Masked password box. Confirm = ask twice. Returns the password, or $null when skipped.
+    return (Request-KitAnswer @{ Kind = 'password'; Text = $Text; Confirm = $Confirm; SkipText = $SkipText })
+}
 function Show-KitFolder([string]$Text) { return "$(Request-KitAnswer @{ Kind = 'folder'; Text = $Text })" }
 function Show-KitChoice([string]$Text, [string[]]$Options, [int]$Default = 0) {
     $r = Request-KitAnswer @{ Kind = 'choice'; Text = $Text; Options = $Options; Default = $Default }
@@ -167,6 +171,10 @@ $secondary
   </Setter.Value></Setter>
 </Style>
 <Style TargetType="TextBox">
+  <Setter Property="Background" Value="$($p.Card)"/><Setter Property="Foreground" Value="$($p.Fg)"/><Setter Property="BorderBrush" Value="$($p.Line)"/>
+  <Setter Property="CaretBrush" Value="$($p.Fg)"/><Setter Property="Padding" Value="10,7"/><Setter Property="BorderThickness" Value="1"/>
+</Style>
+<Style TargetType="PasswordBox">
   <Setter Property="Background" Value="$($p.Card)"/><Setter Property="Foreground" Value="$($p.Fg)"/><Setter Property="BorderBrush" Value="$($p.Line)"/>
   <Setter Property="CaretBrush" Value="$($p.Fg)"/><Setter Property="Padding" Value="10,7"/><Setter Property="BorderThickness" Value="1"/>
 </Style>
@@ -344,6 +352,43 @@ function Show-KitDialog($m) {
             $w.Add_ContentRendered({ $this.FindName('Body').Children[0].Focus() | Out-Null })
             if (Show-KitModal $w 'input') { return $tb.Text }
             return ''
+        }
+        'password' {
+            $w = New-KitDialog '' 560
+            Set-KitDialogText $w "$($m.Text)"
+            $body = $w.FindName('Body')
+            $pb1 = New-Object System.Windows.Controls.PasswordBox
+            [void]$body.Children.Add($pb1)
+            $pb2 = $null
+            if ($m.Confirm) {
+                $lbl = New-Object System.Windows.Controls.TextBlock
+                $lbl.Text = 'Type it again:'; $lbl.Margin = '0,12,0,4'
+                [void]$body.Children.Add($lbl)
+                $pb2 = New-Object System.Windows.Controls.PasswordBox
+                [void]$body.Children.Add($pb2)
+            }
+            $err = New-Object System.Windows.Controls.TextBlock
+            $err.Foreground = $p.Bad; $err.Margin = '0,8,0,0'; $err.TextWrapping = 'Wrap'; $err.Visibility = 'Collapsed'
+            [void]$body.Children.Add($err)
+            $skip = New-KitButton $w $(if ($m.SkipText) { $m.SkipText } else { 'Skip' }) -Secondary -IsCancel
+            $ok = New-KitButton $w 'OK' -IsDefault
+            $ok.Add_Click({
+                # Body children: [text?] PasswordBox [label PasswordBox] error. Found by type (Tag is used by snapshots).
+                $win = [System.Windows.Window]::GetWindow($this)
+                $kids = @($win.FindName('Body').Children)
+                $pbs = @($kids | Where-Object { $_ -is [System.Windows.Controls.PasswordBox] })
+                $t = @{ P1 = $pbs[0]; P2 = $(if ($pbs.Count -gt 1) { $pbs[1] } else { $null }); Err = $kids[-1] }
+                $msg = $null
+                if (-not $t.P1.Password) { $msg = 'Type a password.' }
+                elseif ($t.P1.Password.Contains('"') -or $t.P1.Password.EndsWith('\')) { $msg = 'Please do not use the " character or end the password with \.' }
+                elseif ($t.P2 -and $t.P1.Password -cne $t.P2.Password) { $msg = 'The two passwords are different. Type them again.'; $t.P2.Clear(); $t.P2.Focus() | Out-Null }
+                if ($msg) { $t.Err.Text = $msg; $t.Err.Visibility = 'Visible'; return }
+                $win.DialogResult = $true
+            })
+            [void]$w.FindName('Right').Children.Add($skip); [void]$w.FindName('Right').Children.Add($ok)
+            $w.Add_ContentRendered({ @($this.FindName('Body').Children | Where-Object { $_ -is [System.Windows.Controls.PasswordBox] })[0].Focus() | Out-Null })
+            if (Show-KitModal $w 'password') { return $pb1.Password }
+            return $null
         }
         'folder' {
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog

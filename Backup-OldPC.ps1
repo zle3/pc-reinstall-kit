@@ -44,7 +44,10 @@ $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $AppVersion = '1.1.0'
 $ScriptVersion = $AppVersion
-$KitFiles = @('1-BACKUP-OLD-PC.bat', '2-SETUP-NEW-PC.bat', 'Backup-OldPC.ps1', 'Setup-NewPC.ps1', 'Kit-UI.ps1', 'checklist.txt', 'README.txt')
+$KitFiles = @('1-BACKUP-OLD-PC.bat', '2-SETUP-NEW-PC.bat', 'Backup-OldPC.ps1', 'Setup-NewPC.ps1', 'Kit-UI.ps1', 'checklist.txt', 'README.txt', '7zr.exe')
+$SecretArchiveName = 'Sensitive-PRIVATE.7z'
+$Script:Fat32 = $false
+$Script:BigFiles = New-Object System.Collections.Generic.List[string]   # files >= 4 GB seen while measuring
 
 # ---------------------------------------------------------------------------
 # Elevation
@@ -219,7 +222,7 @@ function Get-DirSize([string]$Path) {
         $d = $stack.Pop()
         try {
             $di = New-Object System.IO.DirectoryInfo($d)
-            foreach ($f in $di.EnumerateFiles()) { $total += $f.Length }
+            foreach ($f in $di.EnumerateFiles()) { $total += $f.Length; if ($f.Length -ge 4GB) { $Script:BigFiles.Add($f.FullName) } }
             foreach ($s in $di.EnumerateDirectories()) {
                 if (-not ($s.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $stack.Push($s.FullName) }
             }
@@ -243,6 +246,8 @@ function Invoke-Robo([string]$Source, [string]$Dest, [string[]]$Extra = @()) {
     for ($i = 0; $i -lt $Extra.Count; $i++) { if ($Extra[$i] -eq '/XD') { $xd = $i; break } }
     if ($xd -ge 0) { $Extra = @($Extra[0..$xd]) + @($B) + @($Extra | Select-Object -Skip ($xd + 1)) }
     else { $Extra += @('/XD', $B) }
+    # FAT32 cannot hold files of 4 GB or more: skip them cleanly instead of failing the whole folder.
+    if ($Script:Fat32) { $Extra += '/MAX:4294967295' }
     $roboArgs = @($Source, $Dest, '/E', '/R:1', '/W:1', '/XJ', '/MT:16', '/NP', '/NFL', '/NDL', "/LOG+:$Script:RoboLog") + $Extra
     if ($Script:Gui) { Send-KitMessage @{ T = 'progress'; Text = "Copying $(Split-Path $Source -Leaf)... large folders take a while"; Indeterminate = $true } }
     & robocopy.exe @roboArgs | Out-Null
@@ -512,6 +517,26 @@ while (-not $Script:Gui -or $Unattended) {
 }
 
 if (-not (Test-Path -LiteralPath $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null }
+
+function Get-DriveFs([string]$Path) {
+    try {
+        $q = Split-Path -Path $Path -Qualifier -ErrorAction Stop
+        return "$((Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$q'" -ErrorAction Stop).FileSystem)"
+    } catch { return '' }
+}
+if ((Get-DriveFs $OutputPath) -eq 'FAT32') {
+    $Script:Fat32 = $true
+    $fatQ = Split-Path -Path $OutputPath -Qualifier
+    $fatMsg = "$fatQ is formatted as FAT32. FAT32 cannot hold files bigger than 4 GB, so big files (videos, Outlook PST files, disk images) will be skipped and listed at the end. Everything else is backed up normally.`n`nTo back up everything: reformat the drive as exFAT (right-click it in File Explorer > Format - this ERASES it), or use another drive."
+    if ($Script:Gui -and -not $Unattended) {
+        if (-not (Show-KitYesNo "$fatMsg`n`nContinue with this drive?" $true)) { throw 'Backup cancelled. Reformat the drive as exFAT or pick another drive, then run the backup again.' }
+    } else {
+        Write-Host ''
+        Write-Host "  $($fatMsg -replace "`n`n", ' ')" -ForegroundColor Yellow
+    }
+    [void]$Script:Warnings.Add("Backup drive $fatQ is FAT32: files of 4 GB or more were skipped.")
+}
+
 $B = Join-Path $OutputPath ("PCBackup_{0}_{1}" -f $env:COMPUTERNAME, (Get-Date -Format 'yyyy-MM-dd_HHmm'))
 $Dirs = @{}
 foreach ($d in 'Apps', 'Drivers', 'Network', 'Settings', 'Browsers', 'AppConfigs', 'UserFiles', 'Logs', 'System') {
@@ -1860,6 +1885,15 @@ Invoke-Step 'Copy user files' {
         Write-Warn2 ("Selected folders need {0} but only {1} free on the backup drive." -f (Format-Size $need), (Format-Size $freeBytes))
         if (-not (Ask-YesNo 'Copy anyway (it will stop when the drive is full)?' $false)) { return }
     }
+    if ($Script:Fat32) {
+        $big = @($Script:BigFiles | Where-Object { $bf = $_; @($sel | Where-Object { $bf.StartsWith($_.Path.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }).Count } | Select-Object -Unique)
+        if ($big) {
+            $M.SkippedBigFiles = $big
+            Write-Warn2 ("{0} files are 4 GB or bigger and cannot go on this FAT32 drive - copy them to another drive yourself:" -f $big.Count)
+            foreach ($bf in ($big | Select-Object -First 15)) { Write-Info "   $bf ($(try { Format-Size (Get-Item -LiteralPath $bf -Force -ErrorAction Stop).Length } catch { '4 GB+' }))" }
+            if ($big.Count -gt 15) { Write-Info "   ... and $($big.Count - 15) more (all listed in manifest.json, SkippedBigFiles)" }
+        }
+    }
     foreach ($f in $sel) {
         $dest = Join-Path $Dirs.UserFiles ("{0}\{1}" -f (Get-SafeName $f.User), (Get-SafeName $f.Folder))
         Write-Info ("Copying {0} {1} ({2})... large folders take a while - this is normal, no need to press anything" -f $f.User, $f.Folder, $f.Size)
@@ -1868,6 +1902,83 @@ Invoke-Step 'Copy user files' {
         $f.Backup = $dest.Substring($B.Length + 1)
         if ($ok) { Write-Ok "$($f.Folder) copied" } else { Write-Warn2 "$($f.Folder): some files could not be copied (see Logs\robocopy.log)" }
     }
+}
+
+# ---------------------------------------------------------------------------
+# 9b. Lock passwords and keys in a password-protected 7-Zip archive
+# ---------------------------------------------------------------------------
+function Find-7Zip {
+    foreach ($p in @((Join-Path $PSScriptRoot '7zr.exe'), "$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")) {
+        if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+    return $null
+}
+
+function Read-NewPassword([string]$Text) {
+    # Returns the chosen password, or $null to leave the files unlocked.
+    if ($Script:Gui) { return (Show-KitPassword $Text $true 'Leave unlocked') }
+    Write-Host ''
+    Write-Host "  $($Text -replace "`n+", "`n  ")" -ForegroundColor White
+    while ($true) {
+        $s1 = Read-Host '  Password (press Enter to leave them unlocked)' -AsSecureString
+        $p1 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s1))
+        if (-not $p1) { return $null }
+        if ($p1.Contains('"') -or $p1.EndsWith('\')) { Write-Host '  Please do not use the " character or end with \.' -ForegroundColor Yellow; continue }
+        $s2 = Read-Host '  Type it again' -AsSecureString
+        $p2 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s2))
+        if ($p1 -ceq $p2) { return $p1 }
+        Write-Host '  The two passwords are different. Try again.' -ForegroundColor Yellow
+    }
+}
+
+Invoke-Step 'Lock passwords and keys' {
+    # Everything that would let a finder of the drive into accounts or networks.
+    $rel = @('Network\WiFi', 'System\BitLocker-RecoveryKeys-PRIVATE.txt', 'Browsers\PasswordExports-PRIVATE')
+    $rel += @($Script:BrowserBackups | Where-Object { $_.Engine -eq 'Gecko' -and $_.BackupFolder } | ForEach-Object { $_.BackupFolder })
+    $rel += @($M.AppConfigs | Where-Object { $_.Sensitive -and $_.Backup } | ForEach-Object { $_.Backup })
+    $rel = @($rel | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $B $_)) } | Select-Object -Unique)
+    if (-not $rel) { Write-Info 'No passwords or keys to lock.'; return }
+
+    $names = @()
+    if ($rel -contains 'Network\WiFi') { $names += 'Wi-Fi passwords' }
+    if ($rel -contains 'System\BitLocker-RecoveryKeys-PRIVATE.txt') { $names += 'BitLocker recovery keys' }
+    if ($rel -contains 'Browsers\PasswordExports-PRIVATE') { $names += 'exported browser passwords' }
+    if (@($Script:BrowserBackups | Where-Object { $_.Engine -eq 'Gecko' -and $rel -contains $_.BackupFolder }).Count) { $names += 'Firefox/Thunderbird profiles (saved logins)' }
+    $sens = @($M.AppConfigs | Where-Object { $_.Sensitive -and $rel -contains $_.Backup } | ForEach-Object Name)
+    if ($sens) { $names += ($sens -join ', ') }
+
+    $7z = Find-7Zip
+    if (-not $7z) { Write-Warn2 "7zr.exe is missing from the kit, so passwords and keys ($($names -join '; ')) were saved UNLOCKED. Keep this drive private."; return }
+    if ($Unattended) { Write-Warn2 'Unattended run: passwords and keys were saved UNLOCKED. Keep this drive private.'; return }
+
+    $pw = Read-NewPassword ("Lock the passwords and keys in this backup with a password?`n`nThese go into one locked file, $($SecretArchiveName):`n$($names -join "`n")`n`nEverything else in the backup stays normal. Pick a password you will remember - the new PC asks for it. If you forget it, only these items are lost; the rest of the backup still works.")
+    if (-not $pw) { Write-Warn2 'Passwords and keys were left UNLOCKED in the backup. Keep this drive private.'; return }
+
+    Write-Info "Locking $($rel.Count) items..."
+    if ($Script:Gui) { Send-KitMessage @{ T = 'progress'; Text = 'Locking passwords and keys...'; Indeterminate = $true } }
+    $arc = Join-Path $B $SecretArchiveName
+    $add = -1; $test = -1
+    Push-Location -LiteralPath $B
+    try {
+        # -mhe=on also hides the file names. Relative paths so Setup can unpack them in the same layout.
+        & $7z a -t7z -mx=1 -mhe=on "-p$pw" -bso0 -bsp0 -y -- $SecretArchiveName $rel 2>&1 | Out-Null
+        $add = $LASTEXITCODE
+        if ($add -eq 0) { & $7z t "-p$pw" -bso0 -bsp0 -- $SecretArchiveName 2>&1 | Out-Null; $test = $LASTEXITCODE }
+    } finally { Pop-Location; $pw = $null }
+    if ($Script:Gui) { Send-KitMessage @{ T = 'progress'; Done = $true } }
+
+    if ($add -ne 0 -or $test -ne 0) {
+        Remove-Item -LiteralPath $arc -Force -ErrorAction SilentlyContinue
+        Write-Warn2 "Could not lock the passwords and keys (7-Zip code $add/$test). They were left UNLOCKED - keep this drive private."
+        return
+    }
+    foreach ($r in $rel) {
+        try { Remove-Item -LiteralPath (Join-Path $B $r) -Recurse -Force -ErrorAction Stop }
+        catch { Write-Warn2 "Locked, but the unlocked copy of $r could not be deleted - delete it yourself." }
+    }
+    $M.SensitiveArchive = $SecretArchiveName
+    $M.SensitiveItems = $rel
+    Write-Ok "Passwords and keys locked in $SecretArchiveName ($($rel.Count) items)"
 }
 
 # ---------------------------------------------------------------------------
@@ -2189,7 +2300,9 @@ Invoke-Step 'CHECKLIST.txt' {
         & $add '[ ] Deactivate / sign out / find license keys for:'
         foreach ($a in $lic) { & $add "      - $($a.Name)" }
     }
-    if ($M.BitLocker | Where-Object { $_.Protection -eq 'On' }) { & $add '[ ] BitLocker keys saved in System\BitLocker-RecoveryKeys-PRIVATE.txt (needed to unlock other encrypted drives).' }
+    if ($M.BitLocker | Where-Object { $_.Protection -eq 'On' }) { & $add $(if ($M.SensitiveArchive) { "[ ] BitLocker keys saved (locked in $($M.SensitiveArchive)) - needed to unlock other encrypted drives." } else { '[ ] BitLocker keys saved in System\BitLocker-RecoveryKeys-PRIVATE.txt (needed to unlock other encrypted drives).' }) }
+    if ($M.SensitiveArchive) { & $add "[ ] You remember the password for $($M.SensitiveArchive) (Wi-Fi, browser logins, keys). Write it down somewhere safe that is NOT this drive." }
+    if ($M.SkippedBigFiles) { & $add "[ ] $(@($M.SkippedBigFiles).Count) files of 4 GB or more did not fit on the FAT32 drive - copy them elsewhere (list in manifest.json, SkippedBigFiles)." }
     $sysGames = @($M.Games.Steam | Where-Object OnSystemDrive)
     if ($sysGames) { & $add "[ ] $($sysGames.Count) Steam games are on $env:SystemDrive and will need re-downloading (or move them to another drive in Steam > Settings > Storage first)." }
     & $add '[ ] Game saves without cloud sync (Documents\My Games, Saved Games, %APPDATA% for some games) are backed up.'
@@ -2215,10 +2328,14 @@ foreach ($d in (Get-ChildItem -LiteralPath $B -Force -ErrorAction SilentlyContin
 }
 try { Stop-Transcript | Out-Null } catch { }
 
-# Make the backup drive a ready-to-use setup stick: copy the kit next to the backup + a START HERE note.
+# Make the backup drive a ready-to-use setup stick: keep the kit + a START HERE note with the backup.
+# Backup saved next to the kit: that folder already has everything. Otherwise copy the kit INTO the
+# backup folder, so nothing is scattered across the folder the user picked (it may be C:\ or a drive root).
 $KitRoot = Split-Path $B -Parent
 $kitCopied = $false
-if ($PSScriptRoot -and ((Resolve-Path -LiteralPath $KitRoot).Path.TrimEnd('\') -ne (Resolve-Path -LiteralPath $PSScriptRoot).Path.TrimEnd('\'))) {
+$besideKit = $PSScriptRoot -and ((Resolve-Path -LiteralPath $KitRoot).Path.TrimEnd('\') -eq (Resolve-Path -LiteralPath $PSScriptRoot).Path.TrimEnd('\'))
+if (-not $besideKit) { $KitRoot = $B }
+if ($PSScriptRoot -and -not $besideKit) {
     try {
         foreach ($f in $KitFiles) {
             $src = Join-Path $PSScriptRoot $f
@@ -2227,28 +2344,118 @@ if ($PSScriptRoot -and ((Resolve-Path -LiteralPath $KitRoot).Path.TrimEnd('\') -
         $kitCopied = $true
     } catch { Write-Warn2 "Could not copy the setup program to $KitRoot ($($_.Exception.Message)). Copy the kit files there yourself." }
 }
-$startHere = Join-Path $KitRoot 'START HERE - after reinstalling Windows.txt'
-@(
-    "PC REINSTALL KIT v$AppVersion"
-    '=================================================================='
-    ''
-    "This drive holds the backup of $env:COMPUTERNAME made on $(Get-Date -Format 'd MMMM yyyy')"
-    "(folder $(Split-Path $B -Leaf))."
-    ''
-    'BEFORE WIPING THE OLD PC'
-    "  Open $(Split-Path $B -Leaf)\CHECKLIST.txt and go through it."
-    ''
-    'AFTER REINSTALLING WINDOWS'
-    '  1. Plug this drive into the PC.'
-    '  2. Open this drive in File Explorer.'
-    '  3. Double-click  2-SETUP-NEW-PC.bat  and click Yes when Windows asks for permission.'
-    '     (If Windows says "Windows protected your PC": click More info > Run anyway.)'
-    '  4. Click "Start setup". It finds this backup by itself and goes through every step.'
-    ''
-    "Your app list (with download links): $(Split-Path $B -Leaf)\apps.html"
-    ''
-    'Keep this drive private: it contains Wi-Fi passwords and browser data.'
-) | Set-Content -LiteralPath $startHere -Encoding UTF8
+$bName = Split-Path $B -Leaf
+$locked = [bool]$M.SensitiveArchive
+function Write-StartHere([string]$Dir, [bool]$KitInBackup) {
+    $inB = if ($KitInBackup) { '' } else { "$bName\" }
+    $openStep = if ($KitInBackup) { "  2. Open this drive in File Explorer, then the folder $bName." } else { '  2. Open this drive in File Explorer.' }
+    $lines = @(
+        "PC REINSTALL KIT v$AppVersion"
+        '=================================================================='
+        ''
+        "This drive holds the backup of $env:COMPUTERNAME made on $(Get-Date -Format 'd MMMM yyyy')"
+        "(folder $bName)."
+        ''
+        'BEFORE WIPING THE OLD PC'
+        "  Open $($inB)CHECKLIST.txt and go through it."
+        ''
+        'AFTER REINSTALLING WINDOWS'
+        '  1. Plug this drive into the PC.'
+        $openStep
+        '  3. Double-click  2-SETUP-NEW-PC.bat  and click Yes when Windows asks for permission.'
+        '     (If Windows says "Windows protected your PC": click More info > Run anyway.)'
+        '  4. Click "Start setup". It finds this backup by itself and goes through every step.'
+        ''
+        "Your app list (with download links): $($inB)apps.html"
+        ''
+    )
+    if ($locked) {
+        $lines += "Passwords and keys (Wi-Fi, browser logins, SSH ...) are locked in $($inB)$SecretArchiveName"
+        $lines += 'with the password you chose. Setup asks for it. Without it only those items are lost.'
+        $lines += 'Keep this drive private anyway: it holds your files and browser history.'
+    } else {
+        $lines += 'Keep this drive private: it contains Wi-Fi passwords and browser data.'
+    }
+    $lines | Set-Content -LiteralPath (Join-Path $Dir 'START HERE - after reinstalling Windows.txt') -Encoding UTF8
+}
+Write-StartHere $KitRoot ($KitRoot -eq $B)
+
+# Optional second copy: e.g. backup on this PC plus a USB stick (the copy that survives the reinstall).
+function Copy-BackupElsewhere {
+    $bq = ''; try { $bq = Split-Path $B -Qualifier } catch { }
+    $text = if ($bq -ieq $env:SystemDrive) { "The backup is on $env:SystemDrive. Reinstalling Windows ERASES it.`nCopy it to a USB stick or another drive now?" }
+            else { 'Make a second copy of the backup on another drive? Two copies are safer than one.' }
+    $text += "`n`nBackup size: $(Format-Size $total)."
+    while ($true) {
+        $drives = @(Get-OtherDrives | Where-Object { $_.DeviceID -ine $bq })
+        $opts = @(); $paths = @()
+        foreach ($d in $drives) {
+            $kind = if ($d.DriveType -eq 2) { 'USB drive' } else { 'Drive' }
+            $label = if ($d.VolumeName) { " ($($d.VolumeName))" } else { '' }
+            $opts += ('{0} {1}{2} - {3} free' -f $kind, $d.DeviceID, $label, (Format-Size $d.FreeSpace))
+            $paths += ($d.DeviceID + '\')
+        }
+        $opts += 'Choose a folder...'; $paths += '?folder'
+        $opts += 'Look for drives again (plug in a USB stick first)'; $paths += '?rescan'
+        $opts += 'No second copy'; $paths += '?no'
+        $def = if ($drives) { 0 } else { $opts.Count - 1 }
+        if ($Script:Gui) {
+            $c = Show-KitChoice $text $opts $def
+        } else {
+            Write-Host ''
+            Write-Host "  $($text -replace "`n+", "`n  ")" -ForegroundColor White
+            for ($i = 0; $i -lt $opts.Count; $i++) { Write-Host ('   {0}. {1}' -f ($i + 1), $opts[$i]) }
+            $a = Read-Host "  Type a number (Enter = $($def + 1))"
+            $c = if ([string]::IsNullOrWhiteSpace($a)) { $def } elseif ($a.Trim() -match '^\d+$') { [int]$a.Trim() - 1 } else { -2 }
+            if ($c -lt -1 -or $c -ge $opts.Count) { continue }
+        }
+        if ($c -lt 0) { return $null }
+        $pick = $paths[$c]
+        if ($pick -eq '?no') { return $null }
+        if ($pick -eq '?rescan') { continue }
+        if ($pick -eq '?folder') {
+            $root = if ($Script:Gui) { Show-KitFolder 'Choose where to put the second copy' } else { (Read-Host '  Folder for the second copy').Trim('"', ' ') }
+            if (-not $root) { continue }
+        } else { $root = $pick }
+        if (-not (Test-Path -LiteralPath $root)) { try { New-Item -ItemType Directory -Path $root -Force -ErrorAction Stop | Out-Null } catch { Write-Warn2 "Cannot use $root ($($_.Exception.Message))."; continue } }
+        $dest = Join-Path $root $bName
+        if ($dest.TrimEnd('\') -ieq $B.TrimEnd('\')) { continue }
+        $free = 0; try { $free = (Get-PSDrive -Name ((Split-Path $root -Qualifier).TrimEnd(':')) -ErrorAction Stop).Free } catch { }
+        if ($free -and $total -gt $free) {
+            $msg = "Not enough space on $root ($(Format-Size $free) free, backup is $(Format-Size $total)). Pick another drive."
+            if ($Script:Gui) { Show-KitInfo $msg } else { Write-Host "  $msg" -ForegroundColor Yellow }
+            continue
+        }
+        $robo = @($B, $dest, '/E', '/R:1', '/W:1', '/MT:16', '/NP', '/NFL', '/NDL', "/LOG:$(Join-Path $env:TEMP 'pckit-second-copy.log')")
+        if ((Get-DriveFs $root) -eq 'FAT32') {
+            $robo += '/MAX:4294967295'
+            $bigIn = @(Get-ChildItem -LiteralPath $B -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 4GB })
+            if ($bigIn) { Write-Warn2 ("{0} is FAT32: {1} backup files of 4 GB or more are not in the second copy." -f (Split-Path $root -Qualifier), $bigIn.Count) }
+        }
+        Write-Info "Copying the backup to $dest... this can take a while"
+        if ($Script:Gui) { Send-KitMessage @{ T = 'progress'; Text = "Copying the backup to $dest..."; Indeterminate = $true } }
+        & robocopy.exe @robo | Out-Null
+        $code = $LASTEXITCODE
+        if ($Script:Gui) { Send-KitMessage @{ T = 'progress'; Done = $true } }
+        if ($code -ge 8) { Write-Warn2 "The second copy to $dest had errors (robocopy code $code, log: $env:TEMP\pckit-second-copy.log)."; return $null }
+        if ($KitRoot -ne $B -and $PSScriptRoot) {
+            # The kit sits next to the backup, not inside it: put a copy inside the second copy so it works alone.
+            foreach ($f in $KitFiles) { $src = Join-Path $PSScriptRoot $f; if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $dest $f) -Force -ErrorAction SilentlyContinue } }
+            Write-StartHere $dest $true
+        }
+        Write-Ok "Second copy saved: $dest"
+        return $dest
+    }
+}
+$SecondCopy = $null
+if (-not $Unattended) { $SecondCopy = Copy-BackupElsewhere }
+if ($SecondCopy) {
+    $sq = ''; try { $sq = Split-Path $SecondCopy -Qualifier } catch { }
+    if ($sq -and $sq -ine $env:SystemDrive) {
+        $keep = @($Script:Warnings | Where-Object { $_ -notlike '*saved on the system drive*' })
+        $Script:Warnings.Clear(); foreach ($w in $keep) { [void]$Script:Warnings.Add($w) }
+    }
+}
 
 Write-Host ''
 Write-Host '======================================================================' -ForegroundColor Green
@@ -2264,9 +2471,14 @@ if ($Script:Errors.Count) {
     Write-Host ''
     Write-Host "  $($Script:Errors.Count) sections failed (details in Logs\errors.log)." -ForegroundColor Red
 }
+if ($SecondCopy) { Write-Host "  Second copy: $SecondCopy" -ForegroundColor Green }
 Write-Host ''
-Write-Host '  Files containing secrets (keep the drive private):' -ForegroundColor Yellow
-Write-Host '   Network\WiFi (Wi-Fi passwords), System\BitLocker-*, Browsers\PasswordExports-PRIVATE, Browsers\*\Firefox (saved logins), AppConfigs\SSH*' -ForegroundColor Yellow
+if ($locked) {
+    Write-Host "  Passwords and keys are locked in $SecretArchiveName. Remember the password - Setup asks for it." -ForegroundColor Yellow
+} else {
+    Write-Host '  Files containing secrets (keep the drive private):' -ForegroundColor Yellow
+    Write-Host '   Network\WiFi (Wi-Fi passwords), System\BitLocker-*, Browsers\PasswordExports-PRIVATE, Browsers\*\Firefox (saved logins), AppConfigs\SSH*' -ForegroundColor Yellow
+}
 Write-Host ''
 Write-Host "  Next: read CHECKLIST.txt before wiping. After reinstalling, plug in this drive and run 2-SETUP-NEW-PC.bat from $KitRoot" -ForegroundColor Cyan
 if ($Script:Gui) {
@@ -2274,8 +2486,10 @@ if ($Script:Gui) {
     Send-KitMessage @{ T = 'paths'; Folder = $KitRoot; Report = (Join-Path $B 'report.html'); Apps = (Join-Path $B 'apps.html'); Checklist = (Join-Path $B 'CHECKLIST.txt') }
     Send-KitMessage @{ T = 'done'; Text = "Backup complete ($(Format-Size $total))" }
     if (-not $Unattended) {
-        $where = if ($kitCopied) { "Everything is on $KitRoot - the backup AND the setup program." } else { "The backup is in $B." }
-        Show-KitInfo ("Backup complete.`n`n$where`n`nNext:`n1. Open the checklist (button below) and finish it before wiping this PC.`n2. After reinstalling Windows, plug this drive in and double-click 2-SETUP-NEW-PC.bat on it.`n`nThe same steps are in 'START HERE - after reinstalling Windows.txt' on the drive.") 'Got it'
+        $where = if ($kitCopied) { "Everything is in $KitRoot - the backup AND the setup program." } else { "The backup is in $B." }
+        if ($SecondCopy) { $where += "`nSecond copy: $SecondCopy" }
+        if ($locked) { $where += "`n`nPasswords and keys are locked with your password. Remember it - the new PC asks for it." }
+        Show-KitInfo ("Backup complete.`n`n$where`n`nNext:`n1. Open the checklist (button below) and finish it before wiping this PC.`n2. After reinstalling Windows, plug this drive in and double-click 2-SETUP-NEW-PC.bat in $(Split-Path $KitRoot -Leaf).`n`nThe same steps are in 'START HERE - after reinstalling Windows.txt' in that folder.") 'Got it'
     }
     return
 }

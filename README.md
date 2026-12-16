@@ -2,7 +2,7 @@
 
 Two Windows scripts for reinstalling Windows without losing anything:
 
-1. **Before wiping:** `1-BACKUP-OLD-PC.bat` records installed apps, drivers, settings, Wi-Fi networks, printers, browser bookmarks/extensions/profiles, app settings and (optionally) personal files. It writes a report, an app download list and a "before you wipe" checklist, and copies itself onto the backup drive so the drive is ready for the new PC.
+1. **Before wiping:** `1-BACKUP-OLD-PC.bat` records installed apps, drivers, settings, Wi-Fi networks, printers, browser bookmarks/extensions/profiles, app settings and (optionally) personal files. It writes a report, an app download list and a "before you wipe" checklist, and copies itself into the backup folder so the drive is ready for the new PC (nothing is scattered in the folder you picked).
 2. **After reinstalling:** `2-SETUP-NEW-PC.bat` on that drive walks through setup step by step: internet and drivers, Windows Update, reinstalling apps automatically (winget), restoring browsers, files and settings, and a guided checklist.
 
 Both run as a normal app window with a step list, progress bars and dialogs. If the window can't open, they fall back to a text console.
@@ -53,7 +53,9 @@ The highlighted button in every dialog is the recommended choice.
 - Windows 10 or 11 (Windows PowerShell 5.1, built in)
 - Administrator rights (it asks)
 - winget / App Installer for automatic app installs (built into current Windows)
+- `7zr.exe` from [7-zip.org](https://www.7-zip.org/download.html) in the kit folder, to password-lock passwords and keys (optional; without it they are saved unlocked)
+- An exFAT or NTFS backup drive (FAT32 works, but files over 4 GB are skipped)
 
 ## Privacy
 
-Everything stays on your drive. Nothing is uploaded anywhere. The backup folder contains private data (Wi-Fi passwords, browser data, optional password exports), so keep the drive safe. The setup's last step offers to delete those files.
+Everything stays on your drive. Nothing is uploaded anywhere. Passwords and keys (Wi-Fi passwords, password exports, BitLocker keys, Firefox logins, SSH and cloud configs) go into `Sensitive-PRIVATE.7z`, locked with AES-256 and a password you choose. Setup asks for it and unpacks them to a temp folder on the new PC only while it runs. Forgetting the password loses only those items. The rest of the backup (files, browser history) is not encrypted, so still keep the drive safe. The setup's last step offers to delete the private files.

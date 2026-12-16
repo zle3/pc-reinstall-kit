@@ -529,10 +529,55 @@ function Save-Progress { try { $Script:Progress | ConvertTo-Json -Depth 5 | Set-
 function Set-Done([string]$Key) { $Script:Progress[$Key] = (Get-Date).ToString('s'); Save-Progress }
 function Test-Done([string]$Key) { return $Script:Progress.ContainsKey($Key) }
 
+# Passwords and keys the backup locked in a 7-Zip archive: unpack them to a temp folder on THIS PC
+# (never back onto the drive) and read them from there. Deleted again when setup closes.
+$Script:Unlocked = $null
+$Script:UnlockDir = Join-Path $env:TEMP 'PCKit-Unlocked'
+function Remove-Unlocked { if (Test-Path -LiteralPath $Script:UnlockDir) { Remove-Item -LiteralPath $Script:UnlockDir -Recurse -Force -ErrorAction SilentlyContinue } }
+function Resolve-BPath([string]$Rel) {
+    # Path of a backup item: the unlocked copy when the item was in the locked archive, else the backup folder.
+    if ($Script:Unlocked -and $Rel) { $u = Join-Path $Script:Unlocked $Rel; if (Test-Path -LiteralPath $u) { return $u } }
+    return (Join-Path $B $Rel)
+}
+function Find-7Zip {
+    foreach ($p in @((Join-Path $PSScriptRoot '7zr.exe'), $(if ($B) { Join-Path $B '7zr.exe' }), "$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe")) {
+        if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+    return $null
+}
+Remove-Unlocked   # left over from a run that was closed early
+if ($B -and $M.SensitiveArchive -and (Test-Path -LiteralPath (Join-Path $B $M.SensitiveArchive))) {
+    $7z = Find-7Zip
+    if (-not $7z) {
+        Write-Warn2 "Passwords and keys are locked in $($M.SensitiveArchive), but 7zr.exe is missing next to the setup program, so Wi-Fi networks, Firefox logins and keys will be skipped. Put 7zr.exe next to 2-SETUP-NEW-PC.bat and start setup again."
+    } else {
+        $arc = Join-Path $B $M.SensitiveArchive
+        $wrong = $false
+        while ($true) {
+            $prompt = 'Type the password you chose for the passwords and keys (Wi-Fi, browser logins, SSH ...) when you made the backup.'
+            if ($wrong) { $prompt = "That password did not work. Try again.`n`n$prompt" }
+            $pw = $null
+            if ($Script:Gui) { $pw = Show-KitPassword $prompt $false 'Skip these' }
+            else {
+                Write-Host "  $($prompt -replace "`n+", "`n  ")" -ForegroundColor White
+                $ss = Read-Host '  Password (press Enter to skip)' -AsSecureString
+                $pw = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($ss))
+            }
+            if (-not $pw) { Write-Warn2 'Locked passwords and keys skipped: Wi-Fi networks, Firefox logins and keys from the backup will not be restored.'; break }
+            New-Item -ItemType Directory -Path $Script:UnlockDir -Force | Out-Null
+            & $7z x "-p$pw" -y -bso0 -bsp0 "-o$($Script:UnlockDir)" -- $arc 2>&1 | Out-Null
+            $code = $LASTEXITCODE; $pw = $null
+            if ($code -eq 0) { $Script:Unlocked = $Script:UnlockDir; Write-Ok 'Passwords and keys unlocked (kept on this PC only while setup is open).'; break }
+            Remove-Unlocked
+            $wrong = $true
+        }
+    }
+}
+
 # Data from the backup
 $Script:WingetIds = @()
 if ($B -and $M.WingetExport) {
-    $ex = Read-JsonFile (Join-Path $B $M.WingetExport)
+    $ex = Read-JsonFile (Resolve-BPath $M.WingetExport)
     if ($ex) {
         foreach ($s in $ex.Sources) {
             foreach ($pkg in $s.Packages) { $Script:WingetIds += [pscustomobject]@{ Id = $pkg.PackageIdentifier; Source = $s.SourceDetails.Name } }
@@ -619,7 +664,7 @@ function Step-Network {
         try { Get-NetAdapter -ErrorAction Stop | Format-Table Name, InterfaceDescription, Status -AutoSize | Out-String | Write-Host } catch { }
         $bad = @(try { Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.Status -ne 'OK' -and ($_.Class -eq 'Net' -or -not $_.Class) } } catch { })
         foreach ($d in $bad) { Write-Info "Device without driver: $($d.FriendlyName) [$($d.Class)]" }
-        $exp = if ($B -and $M.DriverExport) { Join-Path $B $M.DriverExport } else { $null }
+        $exp = if ($B -and $M.DriverExport) { Resolve-BPath $M.DriverExport } else { $null }
         if ($exp -and (Test-Path -LiteralPath $exp)) {
             if (-not $IsAdmin) { Write-Warn2 'Run as administrator to install drivers.' }
             elseif (Ask-YesNo 'Install the NETWORK drivers backed up from the old PC?' $true) {
@@ -638,7 +683,7 @@ function Step-Network {
         }
     }
 
-    $wifiDir = if ($B) { Join-Path $B 'Network\WiFi' } else { $null }
+    $wifiDir = if ($B) { Resolve-BPath 'Network\WiFi' } else { $null }
     if ($wifiDir -and (Test-Path -LiteralPath $wifiDir)) {
         $files = @(Get-ChildItem -LiteralPath $wifiDir -Filter *.xml | ForEach-Object {
             $ssid = $_.BaseName
@@ -731,7 +776,7 @@ function Step-Drivers {
     $sel = Confirm-Selection -Items $links -Title 'Driver download pages to open' -Property @('What') -What 'driver download pages to open in your browser'
     foreach ($l in $sel) { Open-Target $l.Link }
 
-    $exp = if ($B -and $M.DriverExport) { Join-Path $B $M.DriverExport } else { $null }
+    $exp = if ($B -and $M.DriverExport) { Resolve-BPath $M.DriverExport } else { $null }
     if ($exp -and (Test-Path -LiteralPath $exp) -and $IsAdmin) {
         Write-Sub 'Drivers backed up from the old PC'
         Write-Info 'Windows only uses these for devices where they match and are the best available driver.'
@@ -833,7 +878,7 @@ function Step-AppsManual {
         -not ($_.WingetId -and $wingetIdSet.ContainsKey($_.WingetId)) -and
         -not (Test-ProgramInstalled $_.Name $installed)
     } | Sort-Object Category, Name)
-    $page = Join-Path $B 'apps.html'
+    $page = Resolve-BPath 'apps.html'
     if (Test-Path -LiteralPath $page) {
         Write-Info "$($manual.Count) programs from the old PC still need installing by hand."
         Write-Todo 'Your app list opens in the browser: click each app''s button to download it, then tick it off.'
@@ -913,7 +958,7 @@ function Get-GeckoDefaultProfile([string]$Root) {
 
 function Restore-Chromium($bk) {
     $map = $ChromiumMap[$bk.Browser]
-    $src = Join-Path $B $bk.BackupFolder
+    $src = Resolve-BPath $bk.BackupFolder
     if (-not $map) { Write-Warn2 "$($bk.Browser): automatic restore not supported. Import $src\bookmarks.html manually."; return }
     $exe = Get-AppExe $map.Exe
     $baseDir = if ($map.Base -eq 'Local') { $env:LOCALAPPDATA } else { $env:APPDATA }
@@ -969,7 +1014,7 @@ function Restore-Chromium($bk) {
 
 function Restore-Gecko($bk) {
     $map = $GeckoMap[$bk.Browser]
-    $src = Join-Path $B $bk.BackupFolder
+    $src = Resolve-BPath $bk.BackupFolder
     if (-not $map) { return }
     $exe = Get-AppExe $map.Exe
     $root = Join-Path $env:APPDATA $map.Rel
@@ -1044,12 +1089,13 @@ function Step-Browsers {
         catch { Write-Fail "$($bk.Browser): $($_.Exception.Message)" }
     }
 
-    $pwDir = Join-Path $B 'Browsers\PasswordExports-PRIVATE'
+    $pwDir = Resolve-BPath 'Browsers\PasswordExports-PRIVATE'
     $csvs = @(Get-ChildItem -LiteralPath $pwDir -Filter *.csv -ErrorAction SilentlyContinue)
     if ($csvs) {
         Write-Sub 'Exported passwords'
         foreach ($f in $csvs) { Write-Info $f.FullName }
         Write-Todo 'Import the CSV in your browser or password manager:'
+        if ($Script:Unlocked -and $pwDir.StartsWith($Script:Unlocked)) { Write-Info '(This unlocked copy is deleted when setup closes - import it before closing.)' }
         Write-Info 'Chrome:  chrome://password-manager/settings  > Import passwords'
         Write-Info 'Edge:    edge://wallet/passwords  > ... next to Saved passwords > Import passwords'
         Write-Info 'Brave:   brave://password-manager/settings  > Import'
@@ -1070,7 +1116,7 @@ function Step-Files {
     $oldUser = $M.UserName
     $rows = @()
     foreach ($f in $copied) {
-        $src = Join-Path $B $f.Backup
+        $src = Resolve-BPath $f.Backup
         if (-not (Test-Path -LiteralPath $src)) { continue }
         if ($f.Kind -eq 'Known') {
             $dest = Get-KnownFolder $f.Folder
@@ -1089,7 +1135,7 @@ function Step-Files {
         if (Invoke-Robo $r.Source $r.RestoreTo) { Write-Ok $r.Folder } else { Write-Warn2 "$($r.Folder): some files failed (Logs\restore-robocopy.log)" }
     }
     if ($M.OutlookPST) {
-        $pstSrc = Join-Path $B 'AppConfigs\Outlook-PST'
+        $pstSrc = Resolve-BPath 'AppConfigs\Outlook-PST'
         $pstDest = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Outlook Files'
         if ((Test-Path $pstSrc) -and (Ask-YesNo "Copy $(@($M.OutlookPST).Count) Outlook data file(s) to $pstDest ?" $true)) {
             [void](Invoke-Robo $pstSrc $pstDest)
@@ -1140,7 +1186,7 @@ function Step-Settings {
                 if ($s.Category -eq 'Cursor' -and $s.Value -match '\.(cur|ani)$') {
                     $dest = [Environment]::ExpandEnvironmentVariables($s.Value)
                     if (-not (Test-Path -LiteralPath $dest)) {
-                        $srcFile = Join-Path $B ("Settings\CursorFiles\" + (Split-Path $dest -Leaf))
+                        $srcFile = Resolve-BPath ("Settings\CursorFiles\" + (Split-Path $dest -Leaf))
                         if (Test-Path -LiteralPath $srcFile) { New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null; Copy-Item -LiteralPath $srcFile -Destination $dest -Force }
                     }
                 }
@@ -1173,7 +1219,7 @@ function Step-Settings {
 
     # --- Wallpaper ---
     if ($M.Wallpaper.Saved) {
-        $wpSrc = Join-Path $B $M.Wallpaper.Saved
+        $wpSrc = Resolve-BPath $M.Wallpaper.Saved
         if ((Test-Path -LiteralPath $wpSrc) -and (Ask-YesNo 'Set the wallpaper from the old PC?' $true)) {
             $dir = Join-Path ([Environment]::GetFolderPath('MyPictures')) 'Wallpapers'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -1185,7 +1231,7 @@ function Step-Settings {
 
     # --- Power plan ---
     if ($M.Power.Export) {
-        $pow = Join-Path $B $M.Power.Export
+        $pow = Resolve-BPath $M.Power.Export
         $cur = "$(& powercfg.exe /getactivescheme)"
         if ((Test-Path -LiteralPath $pow) -and $cur -notmatch [regex]::Escape($M.Power.ActiveName)) {
             if (Ask-YesNo "Import and activate the old power plan '$($M.Power.ActiveName)'?" $true) {
@@ -1259,7 +1305,7 @@ function Step-Settings {
     # --- Start menu pins (Windows 11) ---
     $build = [int](Get-RegValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' 'CurrentBuild')
     if ($M.Pins.Start2 -and $build -ge 22000) {
-        $s2 = Join-Path $B $M.Pins.Start2
+        $s2 = Resolve-BPath $M.Pins.Start2
         Write-Sub 'Start menu pins'
         Write-Info 'The old Start menu pin layout can be restored. Do this AFTER installing your apps (pins for missing apps disappear).'
         if ((Test-Path -LiteralPath $s2) -and (Ask-YesNo 'Restore the old Start menu pins now?' $false)) {
@@ -1324,7 +1370,7 @@ function Step-System {
             if (Ask-YesNo 'WSL is not set up. Install it now (needs a restart)?' $true) { & wsl.exe --install --no-distribution 2>&1 | Write-KitOutput; Write-Todo 'Restart, then run this step again to import distros.' }
         } else {
             foreach ($d in @($M.WSL | Where-Object Exported)) {
-                $tar = Join-Path $B $d.Exported
+                $tar = Resolve-BPath $d.Exported
                 if ((Test-Path -LiteralPath $tar) -and (Ask-YesNo "Import WSL distro '$($d.Name)' from the backup?" $true)) {
                     $dir = Join-Path $env:LOCALAPPDATA "WSL\$($d.Name)"
                     New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -1338,7 +1384,7 @@ function Step-System {
 
     # Fonts
     if ($M.Fonts) {
-        $fdir = Join-Path $B 'Settings\Fonts'
+        $fdir = Resolve-BPath 'Settings\Fonts'
         $files = @(Get-ChildItem -LiteralPath $fdir -File -ErrorAction SilentlyContinue | Where-Object { -not (Test-Path (Join-Path "$env:SystemRoot\Fonts" $_.Name)) -and -not (Test-Path (Join-Path "$env:LOCALAPPDATA\Microsoft\Windows\Fonts" $_.Name)) })
         if ($files) {
             Write-Sub 'Fonts'
@@ -1452,7 +1498,7 @@ function Step-System {
         $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         foreach ($t in $sel) {
             try {
-                $xml = Get-Content -LiteralPath (Join-Path $B $t.File) -Raw
+                $xml = Get-Content -LiteralPath (Resolve-BPath $t.File) -Raw
                 $xml = $xml -replace 'S-1-5-21-\d+-\d+-\d+-\d+', $sid
                 if ($M.UserProfile) { $xml = $xml.Replace($M.UserProfile, $env:USERPROFILE) }
                 Register-ScheduledTask -Xml $xml -TaskName $t.Name -TaskPath $t.Path -Force -ErrorAction Stop | Out-Null
@@ -1481,7 +1527,7 @@ function Step-AppConfigs {
     $sel = Confirm-Selection -Items $rows -Title 'App settings to restore (existing files are backed up as *.before-restore)' -Property @('Name', 'RestoreTo') -What 'app settings to restore'
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     foreach ($c in $sel) {
-        $src = Join-Path $B $c.Backup
+        $src = Resolve-BPath $c.Backup
         try {
             switch ($c.Type) {
                 'Registry' {
@@ -1517,7 +1563,7 @@ function Step-AppConfigs {
     }
     Update-SessionPath
     foreach ($cli in 'code', 'cursor') {
-        $list = Join-Path $B "AppConfigs\$cli-extensions.txt"
+        $list = Resolve-BPath "AppConfigs\$cli-extensions.txt"
         if (-not (Test-Path $list)) { continue }
         $cmd = Get-Command "$cli.cmd" -ErrorAction SilentlyContinue
         if (-not $cmd) { Write-Info "$cli extension list saved, but '$cli' is not installed yet."; continue }
@@ -1619,14 +1665,16 @@ function Step-Finish {
 
     if ($B) {
         $private = @()
+        # Paths on the backup drive itself (not the unlocked temp copies).
         foreach ($rel in 'Network\WiFi', 'Browsers\PasswordExports-PRIVATE', 'System\BitLocker-RecoveryKeys-PRIVATE.txt') {
             $p = Join-Path $B $rel
             if (Test-Path -LiteralPath $p) { $private += [pscustomobject]@{ Item = $rel; Path = $p } }
         }
         foreach ($brw in @($M.Browsers | Where-Object Engine -eq 'Gecko')) { $p = Join-Path $B $brw.BackupFolder; if (Test-Path -LiteralPath $p) { $private += [pscustomobject]@{ Item = "$($brw.BackupFolder) (saved logins inside)"; Path = $p } } }
+        if ($M.SensitiveArchive -and (Test-Path -LiteralPath (Join-Path $B $M.SensitiveArchive))) { $private += [pscustomobject]@{ Item = "$($M.SensitiveArchive) (password-locked passwords and keys)"; Path = (Join-Path $B $M.SensitiveArchive) } }
         if ($private) {
             Write-Sub 'Private data on the backup drive'
-            Write-Info 'These contain passwords / keys in readable form. Delete them once everything works, or keep the drive somewhere safe.'
+            Write-Info 'These contain passwords / keys (readable, or locked with your password). Delete them once everything works, or keep the drive somewhere safe.'
             $sel = Confirm-Selection -Items $private -NoDefault -Title 'Private items to DELETE from the backup drive now (cannot be undone)' -Property @('Item') -What 'private items on the backup drive you can delete'
             foreach ($s in $sel) { Remove-Item -LiteralPath $s.Path -Recurse -Force -ErrorAction SilentlyContinue; Write-Ok "Deleted $($s.Item)" }
         }
@@ -1684,8 +1732,8 @@ if ($Script:Gui) {
     if ($B) {
         Send-KitMessage @{ T = 'subtitle'; Text = ("Restoring {0} ({1} {2}) - backup from {3}" -f $M.ComputerName, $OldSys.Manufacturer, $OldSys.Model, ($M.Created -replace 'T.*$', '')) }
         $paths = @{ T = 'paths' }
-        if (Test-Path (Join-Path $B 'report.html')) { $paths.Report = Join-Path $B 'report.html' }
-        if (Test-Path (Join-Path $B 'apps.html')) { $paths.Apps = Join-Path $B 'apps.html' }
+        if (Test-Path (Resolve-BPath 'report.html')) { $paths.Report = Resolve-BPath 'report.html' }
+        if (Test-Path (Resolve-BPath 'apps.html')) { $paths.Apps = Resolve-BPath 'apps.html' }
         Send-KitMessage $paths
         Write-Ok "Backup found: $B"
         if ($M.ScriptVersion -and $M.ScriptVersion -ne $AppVersion) { Write-Info "Backup was made with version $($M.ScriptVersion); this is version $AppVersion." }
@@ -1720,6 +1768,7 @@ if ($Script:Gui) {
         Send-KitMessage @{ T = 'status'; Text = $(if ($doneCount -eq $Steps.Count) { 'All steps are done - enjoy your PC' } else { "$doneCount of $($Steps.Count) steps done" }) }
         Send-KitMessage @{ T = 'busy'; Value = $false }
     }
+    Remove-Unlocked
     return
 }
 
@@ -1746,8 +1795,8 @@ while ($true) {
     $c = Read-Host '  Press Enter, or type a step number (R = report, Q = quit)'
     if ([string]::IsNullOrWhiteSpace($c)) { $c = 'A' }
     if ($c -match '^[qQ]$') { break }
-    if ($c -match '^[rR]$') { if ($B) { Open-Target (Join-Path $B 'report.html') }; continue }
-    if ($c -match '^[lL]$') { if ($B -and (Test-Path (Join-Path $B 'apps.html'))) { Open-Target (Join-Path $B 'apps.html') }; continue }
+    if ($c -match '^[rR]$') { if ($B) { Open-Target (Resolve-BPath 'report.html') }; continue }
+    if ($c -match '^[lL]$') { if ($B -and (Test-Path (Resolve-BPath 'apps.html'))) { Open-Target (Resolve-BPath 'apps.html') }; continue }
     if ($c -match '^[aA]$') {
         foreach ($s in $Steps) {
             if (Test-Done $s.Id) { continue }
@@ -1766,4 +1815,5 @@ while ($true) {
         Wait-Enter 'Press Enter to return to the menu'
     }
 }
+Remove-Unlocked
 try { Stop-Transcript | Out-Null } catch { }
